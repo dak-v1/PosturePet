@@ -12,6 +12,8 @@ const eslintConfig = defineConfig([
     "out/**",
     "build/**",
     "next-env.d.ts",
+    // Output of tsconfig.security-test.json, used by `npm run test:security`.
+    ".test-build/**",
   ]),
 ]);
 

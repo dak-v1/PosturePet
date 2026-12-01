@@ -1,0 +1,14 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "outDir": ".test-build",
+    "module": "commonjs",
+    "moduleResolution": "node",
+    "target": "ES2022",
+    "incremental": false,
+    "isolatedModules": false
+  },
+  "include": ["app/api/analyze/route.ts", "lib/**/*.ts", "next-env.d.ts"],
+  "exclude": ["node_modules", ".next", ".test-build"]
+}

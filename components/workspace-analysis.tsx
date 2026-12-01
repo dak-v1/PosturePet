@@ -8,7 +8,7 @@ import {
   type ChangeEvent,
   type CSSProperties,
 } from "react";
-import type { AnalyzeResponse } from "../lib/analysis-types";
+import { ANALYSIS_ACCESS_CODE_HEADER, type AnalyzeResponse } from "../lib/analysis-types";
 import {
   ACCEPT_ATTRIBUTE,
   formatBytes,
@@ -124,7 +124,12 @@ function boxPosition(box: number[]): CSSProperties | null {
   };
 }
 
-function describeError(status: number, serverMessage?: string): string {
+function describeError(status: number, serverMessage?: string, code?: string): string {
+  if (status === 401) {
+    return code === "access_code_required"
+      ? "Enter the analysis access code to analyse this photo."
+      : "That access code isn’t correct. Check it and try again.";
+  }
   if (status === 400) {
     return serverMessage || "That photo couldn’t be analysed. Try a different photograph.";
   }
@@ -132,12 +137,20 @@ function describeError(status: number, serverMessage?: string): string {
     return serverMessage || "That photo is too large to upload. Please choose a smaller photo.";
   }
   if (status === 429) {
+    // Application rate limiting is reported with a machine-readable code; a
+    // bare 429 comes from Gemini’s own quota and is phrased differently.
+    if (code === "rate_limited" || code === "access_code_locked") {
+      return serverMessage || "You’ve reached the analysis limit. Please wait before trying again.";
+    }
     return "The AI coach is receiving too many requests right now. Wait a moment, then try again.";
   }
   if (status === 502) {
     return "The AI coach couldn’t complete the analysis. Please try again.";
   }
   if (status === 503) {
+    if (code === "rate_limit_unavailable" || code === "not_configured") {
+      return serverMessage || "Workspace analysis is temporarily unavailable. Try again later.";
+    }
     return "The AI coach is temporarily overloaded. Please try again shortly.";
   }
   if (status === 504) {
@@ -148,6 +161,24 @@ function describeError(status: number, serverMessage?: string): string {
 
 function readServerError(value: unknown): string | undefined {
   if (isRecord(value) && typeof value.error === "string") return value.error;
+  return undefined;
+}
+
+function readErrorCode(value: unknown): string | undefined {
+  if (isRecord(value) && typeof value.code === "string") return value.code;
+  return undefined;
+}
+
+/** Retry-After is either delay-seconds or an HTTP date. */
+function parseRetryAfter(value: string | null): number | undefined {
+  if (!value) return undefined;
+  const seconds = Number(value);
+  if (Number.isFinite(seconds) && seconds > 0) return Math.ceil(seconds);
+  const date = Date.parse(value);
+  if (!Number.isNaN(date)) {
+    const remaining = Math.ceil((date - Date.now()) / 1000);
+    if (remaining > 0) return remaining;
+  }
   return undefined;
 }
 
@@ -163,6 +194,7 @@ export default function WorkspaceAnalysis({
   const titleId = useId();
   const consentId = useId();
   const customId = useId();
+  const accessCodeId = useId();
   const [photo, setPhoto] = useState<SelectedPhoto | null>(null);
   const [isCompressing, setIsCompressing] = useState(false);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
@@ -173,10 +205,16 @@ export default function WorkspaceAnalysis({
   const [selectedConstraints, setSelectedConstraints] = useState<string[]>([]);
   const [customConstraint, setCustomConstraint] = useState("");
   const [mockScenario, setMockScenario] = useState<MockScenario>("success");
+  // Held in memory only: never written to localStorage, cookies or the URL.
+  const [accessCode, setAccessCode] = useState("");
+  const [accessCodeRequired, setAccessCodeRequired] = useState(false);
+  const [retryAt, setRetryAt] = useState<number | null>(null);
+  const [clock, setClock] = useState(() => Date.now());
 
   const requestRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
   const compressionRef = useRef(0);
+  const accessCodeRef = useRef<HTMLInputElement | null>(null);
 
   // Release the preview URL when the photo changes or the component unmounts.
   useEffect(() => {
@@ -186,6 +224,37 @@ export default function WorkspaceAnalysis({
   }, [photo]);
 
   useEffect(() => () => abortRef.current?.abort(), []);
+
+  // The server reports whether this deployment requires an access code, so the
+  // field only appears when it is actually needed. No secret is exposed.
+  useEffect(() => {
+    if (MOCK_ANALYSIS_ENABLED) return;
+    const controller = new AbortController();
+    fetch("/api/analyze", { signal: controller.signal, cache: "no-store" })
+      .then(async (response) => (response.ok ? ((await response.json()) as unknown) : null))
+      .then((payload) => {
+        if (isRecord(payload) && typeof payload.accessCodeRequired === "boolean") {
+          setAccessCodeRequired(payload.accessCodeRequired);
+        }
+      })
+      .catch(() => {
+        // Harmless: the analysis request itself returns 401 and reveals the field.
+      });
+    return () => controller.abort();
+  }, []);
+
+  // Ticks down the Retry-After countdown and re-enables the action when it ends.
+  useEffect(() => {
+    if (retryAt === null) return;
+    const timer = window.setInterval(() => {
+      const current = Date.now();
+      setClock(current);
+      if (current >= retryAt) setRetryAt(null);
+    }, 500);
+    return () => window.clearInterval(timer);
+  }, [retryAt]);
+
+  const retrySeconds = retryAt === null ? 0 : Math.max(0, Math.ceil((retryAt - clock) / 1000));
 
   function cancelPending() {
     requestRef.current += 1;
@@ -252,9 +321,14 @@ export default function WorkspaceAnalysis({
   }
 
   async function handleAnalyze() {
-    if (!photo || !consent || isAnalyzing || isCompressing) return;
+    if (!photo || !consent || isAnalyzing || isCompressing || retrySeconds > 0) return;
     if (photo.bytes > MAX_UPLOAD_BYTES) {
       setError("That photo is too large to upload. Please choose a smaller photo.");
+      return;
+    }
+    if (accessCodeRequired && accessCode.trim().length === 0) {
+      setError("Enter the analysis access code before analysing this photo.");
+      accessCodeRef.current?.focus();
       return;
     }
 
@@ -265,6 +339,7 @@ export default function WorkspaceAnalysis({
     setIsAnalyzing(true);
     setError("");
     setAnalysis(null);
+    setRetryAt(null);
 
     const constraints = [...selectedConstraints, customConstraint.trim()]
       .filter(Boolean)
@@ -282,9 +357,13 @@ export default function WorkspaceAnalysis({
         }
         result = mock.analysis;
       } else {
+        const headers: Record<string, string> = { "Content-Type": "application/json" };
+        const code = accessCode.trim();
+        if (code.length > 0) headers[ANALYSIS_ACCESS_CODE_HEADER] = code;
+
         const response = await fetch("/api/analyze", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers,
           signal: controller.signal,
           body: JSON.stringify({
             image: photo.base64,
@@ -298,7 +377,19 @@ export default function WorkspaceAnalysis({
         if (requestId !== requestRef.current) return;
 
         if (!response.ok) {
-          setError(describeError(response.status, readServerError(payload)));
+          if (response.status === 401) {
+            // Reveal the field (if the config check did not) and let the user fix it.
+            setAccessCodeRequired(true);
+            window.requestAnimationFrame(() => accessCodeRef.current?.focus());
+          }
+          if (response.status === 429) {
+            const retryAfter = parseRetryAfter(response.headers.get("retry-after"));
+            if (retryAfter) {
+              setClock(Date.now());
+              setRetryAt(Date.now() + retryAfter * 1000);
+            }
+          }
+          setError(describeError(response.status, readServerError(payload), readErrorCode(payload)));
           return;
         }
 
@@ -663,6 +754,34 @@ export default function WorkspaceAnalysis({
             <p className={styles.charCount}>{customLength} / {MAX_CONSTRAINT_LENGTH}</p>
           </fieldset>
 
+          {accessCodeRequired && !MOCK_ANALYSIS_ENABLED && (
+            <div className={styles.accessBox}>
+              <label className={styles.accessLabel} htmlFor={accessCodeId}>
+                Analysis access code
+              </label>
+              <input
+                ref={accessCodeRef}
+                id={accessCodeId}
+                name="analysis-access-code"
+                type="password"
+                className={styles.textInput}
+                value={accessCode}
+                maxLength={128}
+                autoComplete="off"
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
+                disabled={isAnalyzing}
+                onChange={(event) => setAccessCode(event.target.value)}
+                aria-describedby={`${accessCodeId}-hint`}
+              />
+              <p id={`${accessCodeId}-hint`} className={styles.settingsHint}>
+                Ask the event organiser for the shared code. It stays in this page only and is
+                never saved.
+              </p>
+            </div>
+          )}
+
           <div className={styles.consentBox}>
             <label className={styles.consentLabel} htmlFor={consentId}>
               <input
@@ -713,10 +832,14 @@ export default function WorkspaceAnalysis({
             type="button"
             className={`button primary ${styles.analyzeButton}`}
             onClick={handleAnalyze}
-            disabled={!canAnalyze}
+            disabled={!canAnalyze || retrySeconds > 0}
             aria-busy={isAnalyzing}
           >
-            {isAnalyzing ? "Analysing photo…" : "Analyse photo"}
+            {retrySeconds > 0
+              ? `Try again in ${retrySeconds}s`
+              : isAnalyzing
+                ? "Analysing photo…"
+                : "Analyse photo"}
           </button>
 
           <p className={styles.status} role="status" aria-live="polite">
@@ -724,12 +847,21 @@ export default function WorkspaceAnalysis({
               ? "Analysing your workspace photo. This can take a few seconds."
               : photo && !consent
                 ? "Confirm the consent checkbox to enable analysis."
-                : ""}
+                : accessCodeRequired && !MOCK_ANALYSIS_ENABLED && accessCode.trim().length === 0
+                  ? "Enter the analysis access code to enable analysis."
+                  : ""}
           </p>
 
           {error && (
             <p className={styles.error} role="alert">
               {error}
+            </p>
+          )}
+
+          {retrySeconds > 0 && (
+            <p className={styles.note}>
+              You can analyse another photo in {retrySeconds} second
+              {retrySeconds === 1 ? "" : "s"}. Your photo and choices are kept.
             </p>
           )}
         </div>

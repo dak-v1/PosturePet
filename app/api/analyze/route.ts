@@ -1,11 +1,26 @@
 import { analyzeWorkspace, WorkspaceAnalysisError } from "../../../lib/gemini";
 import type {
+  AnalyzeConfigResponse,
+  AnalyzeErrorCode,
   AnalyzeErrorResponse,
   SupportedImageMimeType,
   WorkspaceAnalysisInput,
 } from "../../../lib/analysis-types";
+import { readRateLimitConfig, resolveRateLimitStore } from "../../../lib/rate-limit/config";
+import {
+  checkAccessCodeLockout,
+  clearAccessCodeFailures,
+  enforceAnalysisRateLimit,
+  recordAccessCodeFailure,
+} from "../../../lib/rate-limit";
+import { RateLimitStoreError } from "../../../lib/rate-limit/types";
+import { ACCESS_CODE_HEADER, readAccessCodeConfig, verifyAccessCode } from "../../../lib/security/access-code";
+import { getClientIdentity } from "../../../lib/security/client-id";
 
 export const runtime = "nodejs";
+// The GET handler reports deployment configuration, so it must never be
+// prerendered with build-time environment values.
+export const dynamic = "force-dynamic";
 
 const MAX_REQUEST_BYTES = 3 * 1024 * 1024;
 const MAX_IMAGE_BYTES = 2 * 1024 * 1024;
@@ -28,9 +43,22 @@ class HttpError extends Error {
   }
 }
 
-function jsonError(status: number, message: string): Response {
+const NO_STORE_HEADERS = { "Cache-Control": "no-store" } as const;
+
+function jsonError(
+  status: number,
+  message: string,
+  code?: AnalyzeErrorCode,
+  retryAfterSeconds?: number,
+): Response {
   const body: AnalyzeErrorResponse = { status: "error", error: message };
-  return Response.json(body, { status });
+  if (code) body.code = code;
+  if (retryAfterSeconds !== undefined) body.retryAfterSeconds = retryAfterSeconds;
+
+  const headers = new Headers(NO_STORE_HEADERS);
+  if (retryAfterSeconds !== undefined) headers.set("Retry-After", String(retryAfterSeconds));
+
+  return Response.json(body, { status, headers });
 }
 
 async function readLimitedBody(request: Request): Promise<Uint8Array<ArrayBuffer>> {
@@ -190,11 +218,102 @@ function parseRequest(body: unknown): WorkspaceAnalysisInput {
   };
 }
 
+/** Reports whether this deployment requires an access code. No secrets involved. */
+export async function GET(): Promise<Response> {
+  const accessCode = readAccessCodeConfig();
+  const body: AnalyzeConfigResponse = { accessCodeRequired: accessCode.state === "required" };
+  return Response.json(body, { headers: NO_STORE_HEADERS });
+}
+
 export async function POST(request: Request): Promise<Response> {
+  let release: (() => Promise<void>) | null = null;
+
   try {
     const contentType = request.headers.get("content-type")?.split(";")[0].trim().toLowerCase();
     if (contentType !== "application/json") {
-      return jsonError(400, "The request must use Content-Type: application/json.");
+      return jsonError(400, "The request must use Content-Type: application/json.", "validation_error");
+    }
+
+    // Fail closed: without a configured code in production, no analysis runs.
+    const accessCode = readAccessCodeConfig();
+    if (accessCode.state === "not-configured") {
+      console.error("[analyze] ANALYSIS_ACCESS_CODE is not configured; refusing to analyse.");
+      return jsonError(
+        503,
+        "Workspace analysis is not configured on this deployment.",
+        "not_configured",
+      );
+    }
+
+    const config = readRateLimitConfig();
+    const resolution = resolveRateLimitStore(config);
+    if (!resolution.ok) {
+      console.error(
+        `[analyze] No usable rate limit store (${resolution.reason}); refusing to call Gemini.`,
+      );
+      return jsonError(
+        503,
+        "Workspace analysis is temporarily unavailable. Please try again later.",
+        "rate_limit_unavailable",
+      );
+    }
+
+    const { store } = resolution;
+    const now = Date.now();
+    const { id: clientId } = getClientIdentity(request);
+
+    try {
+      if (accessCode.state === "required") {
+        const lockout = await checkAccessCodeLockout({ clientId, config, store, now });
+        if (lockout.locked) {
+          return jsonError(
+            429,
+            "Too many incorrect access codes. Please wait before trying again.",
+            "access_code_locked",
+            lockout.retryAfterSeconds,
+          );
+        }
+
+        const provided = request.headers.get(ACCESS_CODE_HEADER);
+        if (!provided || provided.trim().length === 0) {
+          return jsonError(
+            401,
+            "This deployment requires an analysis access code.",
+            "access_code_required",
+          );
+        }
+
+        if (!verifyAccessCode(provided, accessCode.code)) {
+          const attempts = await recordAccessCodeFailure({ clientId, config, store, now });
+          if (attempts >= config.accessCodeMaxFailures) {
+            console.warn("[analyze] Repeated invalid access code attempts from one client.");
+          }
+          return jsonError(
+            401,
+            "That access code isn’t correct. Check it and try again.",
+            "access_code_invalid",
+          );
+        }
+
+        await clearAccessCodeFailures({ clientId, config, store, now });
+      }
+
+      const decision = await enforceAnalysisRateLimit({ clientId, config, store, now });
+      if (!decision.allowed) {
+        return jsonError(429, decision.message, "rate_limited", decision.retryAfterSeconds);
+      }
+      release = decision.release;
+    } catch (error) {
+      if (error instanceof RateLimitStoreError) {
+        // Shared state is unreachable: reject rather than allow unmetered use.
+        console.error("[analyze] Rate limit store failure; failing closed.");
+        return jsonError(
+          503,
+          "Workspace analysis is temporarily unavailable. Please try again later.",
+          "rate_limit_unavailable",
+        );
+      }
+      throw error;
     }
 
     const rawBody = await readLimitedBody(request);
@@ -203,20 +322,28 @@ export async function POST(request: Request): Promise<Response> {
     try {
       body = JSON.parse(new TextDecoder().decode(rawBody));
     } catch {
-      return jsonError(400, "The request body is not valid JSON.");
+      return jsonError(400, "The request body is not valid JSON.", "validation_error");
     }
 
     const input = parseRequest(body);
     const analysis = await analyzeWorkspace(input);
-    return Response.json(analysis);
+    return Response.json(analysis, { headers: NO_STORE_HEADERS });
   } catch (error) {
     if (error instanceof HttpError) {
-      return jsonError(error.status, error.message);
+      return jsonError(error.status, error.message, "validation_error");
     }
     if (error instanceof WorkspaceAnalysisError) {
-      return jsonError(error.httpStatus, error.message);
+      return jsonError(error.httpStatus, error.message, error.code ?? "analysis_failed");
     }
     console.error("[analyze] Unexpected error while handling the request.");
-    return jsonError(500, "Workspace analysis failed. Please try again.");
+    return jsonError(500, "Workspace analysis failed. Please try again.", "internal_error");
+  } finally {
+    if (release) {
+      try {
+        await release();
+      } catch {
+        console.error("[analyze] Failed to release the analysis concurrency lock.");
+      }
+    }
   }
 }

@@ -1,5 +1,9 @@
 import { ApiError, GoogleGenAI, Type } from "@google/genai";
-import type { AnalyzeResponse, WorkspaceAnalysisInput } from "./analysis-types";
+import type {
+  AnalyzeErrorCode,
+  AnalyzeResponse,
+  WorkspaceAnalysisInput,
+} from "./analysis-types";
 
 // This module must only ever run on the server. The key stays in process.env and
 // is never part of a response. A client bundle importing this file fails fast.
@@ -15,6 +19,7 @@ export class WorkspaceAnalysisError extends Error {
   constructor(
     readonly httpStatus: number,
     message: string,
+    readonly code?: AnalyzeErrorCode,
   ) {
     super(message);
     this.name = "WorkspaceAnalysisError";
@@ -29,6 +34,7 @@ function getClient(): GoogleGenAI {
     throw new WorkspaceAnalysisError(
       500,
       "Workspace analysis is not configured. Please try again later.",
+      "not_configured",
     );
   }
   client ??= new GoogleGenAI({ apiKey });
@@ -154,6 +160,7 @@ function toAnalysisError(error: unknown): WorkspaceAnalysisError {
     return new WorkspaceAnalysisError(
       504,
       "Workspace analysis took too long. Please try again.",
+      "timeout",
     );
   }
 
@@ -163,12 +170,14 @@ function toAnalysisError(error: unknown): WorkspaceAnalysisError {
     return new WorkspaceAnalysisError(
       429,
       "The AI coach is receiving too many requests. Please wait a moment and try again.",
+      "upstream_quota",
     );
   }
   if (status === 503) {
     return new WorkspaceAnalysisError(
       503,
       "The AI coach is temporarily overloaded. Please try again shortly.",
+      "upstream_unavailable",
     );
   }
 
@@ -178,6 +187,7 @@ function toAnalysisError(error: unknown): WorkspaceAnalysisError {
   return new WorkspaceAnalysisError(
     502,
     "The AI coach is unavailable right now. Please try again.",
+    "analysis_failed",
   );
 }
 

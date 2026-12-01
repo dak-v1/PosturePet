@@ -478,6 +478,25 @@
   line-height: 1.45;
 }
 
+.accessBox {
+  display: grid;
+  gap: 10px;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--surface);
+}
+
+.accessLabel {
+  font-size: 0.9rem;
+  font-weight: 640;
+}
+
+.accessBox .textInput {
+  min-height: 44px;
+  font-size: 1rem;
+}
+
 .mockControls {
   display: grid;
   gap: 8px;
