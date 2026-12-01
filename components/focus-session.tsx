@@ -1,8 +1,12 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { COMPARISON_SECONDS } from "../lib/lean-comparison";
+import { summarizePosture } from "../lib/posture-summary";
 import { usePostureSession } from "../lib/use-posture-session";
 import { DeskAdjustment } from "./desk-adjustment";
+import { Rabbit } from "./rabbit";
+import WorkspaceAnalysis, { type WorkspaceActionState } from "./workspace-analysis";
 
 const messages = {
   idle: ["Ready to focus", "Start a session when you’re ready to work."],
@@ -16,14 +20,15 @@ const messages = {
   error: ["Session interrupted", ""],
 } as const;
 
-function Rabbit({ concerned = false, small = false }: { concerned?: boolean; small?: boolean }) {
-  return (
-    <span className={`rabbit${concerned ? " rabbit-concerned" : ""}${small ? " rabbit-small" : ""}`} aria-hidden="true">
-      <span className="rabbit-ear rabbit-ear-left" />
-      <span className="rabbit-ear rabbit-ear-right" />
-      <span className="rabbit-head"><span className="rabbit-face" /></span>
-    </span>
-  );
+function prefersReducedMotion() {
+  return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+}
+
+function scrollToPanel(node: HTMLElement | null) {
+  node?.scrollIntoView({
+    behavior: prefersReducedMotion() ? "auto" : "smooth",
+    block: "center",
+  });
 }
 
 export default function FocusSession() {
@@ -34,11 +39,66 @@ export default function FocusSession() {
     videoRef, active, state, score, error, comparison,
     start, calibrate, stop, openAdjustment, closeAdjustment, beginComparison,
   } = usePostureSession(demoMode);
+  const sessionPanelRef = useRef<HTMLElement>(null);
+  const adjustmentRef = useRef<HTMLDivElement>(null);
+  const calibrateButtonRef = useRef<HTMLButtonElement>(null);
+  const [scrollRequest, setScrollRequest] = useState(0);
   const [status, detail] = messages[state];
   const concerned = state === "leaning";
   const cameraAvailable = active && state !== "error";
   const calibrated = state === "steady" || state === "leaning";
   const showAdjustment = comparison.phase !== "hidden";
+  const postureSummary = summarizePosture({ active, state, score, demoMode, comparison });
+
+  let actionState: WorkspaceActionState;
+  if (!active) actionState = "no-session";
+  else if (state === "starting") actionState = "starting";
+  else if (state === "calibrating") actionState = "calibrating";
+  else if (state === "error") actionState = "interrupted";
+  else if (state === "paused") actionState = "paused";
+  else if (state === "out-of-frame") actionState = "needs-frame";
+  else if (!calibrated) actionState = "needs-calibration";
+  else if (comparison.phase === "measuring") actionState = "measuring";
+  else if (comparison.phase === "complete" && comparison.result) actionState = "complete";
+  else if (comparison.beforeSeconds >= COMPARISON_SECONDS) actionState = "ready";
+  else actionState = "baseline";
+
+  // Bring the desk adjustment panel into view when the workspace action opens
+  // it. Runs after render so the conditional panel already exists.
+  useEffect(() => {
+    if (!scrollRequest || !showAdjustment) return;
+    const frame = requestAnimationFrame(() => scrollToPanel(adjustmentRef.current));
+    return () => cancelAnimationFrame(frame);
+  }, [scrollRequest, showAdjustment]);
+
+  function triedWorkspaceSuggestion() {
+    openAdjustment();
+    beginComparison();
+    setScrollRequest((current) => current + 1);
+  }
+
+  function viewComparison() {
+    setScrollRequest((current) => current + 1);
+  }
+
+  function viewSession() {
+    scrollToPanel(sessionPanelRef.current);
+  }
+
+  function guideCalibration() {
+    viewSession();
+    requestAnimationFrame(() => calibrateButtonRef.current?.focus({ preventScroll: true }));
+  }
+
+  function startSession() {
+    if (!active) {
+      start();
+      return;
+    }
+    // An interrupted session must pass through setup before the camera restarts.
+    stop();
+    window.setTimeout(() => start(), 0);
+  }
 
   return (
     <div className="shell">
@@ -54,7 +114,7 @@ export default function FocusSession() {
         </div>
 
         <div className="session-grid">
-          <section className="panel main-panel" aria-label={active ? "Camera preview" : "Session setup"}>
+          <section ref={sessionPanelRef} className="panel main-panel" aria-label={active ? "Camera preview" : "Session setup"}>
             {!active ? (
               <>
                 <div className="rabbit-scene">
@@ -95,13 +155,17 @@ export default function FocusSession() {
                 <div className="session-actions">
                   {state !== "error" && (
                     <>
-                      <button className="button primary" onClick={calibrate} disabled={state === "starting" || state === "calibrating" || state === "paused"}>
+                      <button ref={calibrateButtonRef} className="button primary" onClick={calibrate} disabled={state === "starting" || state === "calibrating" || state === "paused"}>
                         {calibrated ? "Recalibrate" : state === "calibrating" ? "Calibrating…" : "Calibrate"}
                       </button>
                       <button className={concerned ? "button adjustment adjustment-highlight" : "button adjustment"} onClick={showAdjustment ? closeAdjustment : openAdjustment} aria-expanded={showAdjustment} aria-controls="desk-adjustment">
                         {showAdjustment ? "Close adjustment" : "Help me adjust"}
                       </button>
-                      {showAdjustment && <DeskAdjustment comparison={comparison} canBegin={calibrated} onBegin={beginComparison} />}
+                      {showAdjustment && (
+                        <div ref={adjustmentRef}>
+                          <DeskAdjustment comparison={comparison} canBegin={calibrated} onBegin={beginComparison} />
+                        </div>
+                      )}
                     </>
                   )}
                   <button className="button secondary" onClick={stop}>{state === "error" ? "Back to setup" : "Stop session"}</button>
@@ -128,6 +192,21 @@ export default function FocusSession() {
             )}
           </section>
         </div>
+
+        <WorkspaceAnalysis
+          postureSummary={postureSummary}
+          sessionAction={{
+            state: actionState,
+            beforeSeconds: comparison.beforeSeconds,
+            afterSeconds: comparison.afterSeconds,
+            result: comparison.result,
+            onStartSession: startSession,
+            onGuideCalibration: guideCalibration,
+            onViewSession: viewSession,
+            onTried: triedWorkspaceSuggestion,
+            onViewComparison: viewComparison,
+          }}
+        />
       </main>
     </div>
   );

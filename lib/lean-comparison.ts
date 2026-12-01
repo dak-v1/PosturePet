@@ -108,7 +108,9 @@ export function createLeanComparison() {
 
       if (phase === "hidden") {
         before.add({ duration, leaning: last.leaning });
-        return;
+        // Publish baseline progress so callers can guide the user before the
+        // adjustment panel is opened. The measurement itself is unchanged.
+        return snapshot();
       }
       if (phase === "preview" && before.duration < WINDOW_MS) {
         before.add({ duration: Math.min(duration, WINDOW_MS - before.duration), leaning: last.leaning });
